@@ -3,6 +3,7 @@ import { collection, getDocs, doc, updateDoc, writeBatch } from 'firebase/firest
 import { db } from '@/lib/firebase';
 
 export async function POST(request: NextRequest) {
+
   console.log('🔧 Fixing dio -> d/o user ID standardization...');
   
   try {

@@ -18,7 +18,7 @@ import { Bet, Game, Weekend, Settlement, PlayerProp } from '@/types';
 import { getTimeSlot } from './time-slot-utils';
 
 // Collections
-const COLLECTIONS = {
+export const COLLECTIONS = {
   BETS: 'bets',
   GAMES: 'games',
   WEEKENDS: 'weekends',
@@ -29,7 +29,10 @@ const COLLECTIONS = {
   GAME_ID_MAPPINGS: 'game_id_mappings', // Map between internal IDs and external API IDs
   PRE_GAME_ODDS: 'pre_game_odds', // Freeze betting lines before games start - NEVER overwrite
   OVER_UNDER_PREDICTIONS: 'over_under_predictions', // Store over/under predictions and track accuracy
-  HISTORICAL_OVER_UNDER_ANALYSIS: 'historical_over_under_analysis' // Store historical over/under analysis with contextual data
+  HISTORICAL_OVER_UNDER_ANALYSIS: 'historical_over_under_analysis', // Store historical over/under analysis with contextual data
+  GAME_MATCHING_STATS: 'game_matching_stats', // Store per-week matching statistics
+  HISTORICAL_MATCHED_GAMES: 'historical_matched_games', // Store full matched game data with all context for predictive modeling
+  OPTIMIZED_MODELS: 'optimized_models' // Store optimized prediction models
 };
 
 // Bet Management
@@ -1533,6 +1536,309 @@ export const historicalOverUnderService = {
   },
 };
 
+// Game Matching Statistics Service
+export const gameMatchingStatsService = {
+  /**
+   * Save matching statistics for a specific week/year
+   */
+  async saveMatchingStats(year: number, week: number, stats: {
+    totalEspnGames: number;
+    totalOddsGames: number;
+    matchedGames: number;
+    unmatchedEspnGames: number;
+    unmatchedOddsGames: number;
+    matchRate: number;
+    unmatchedEspnDetails?: any[];
+    unmatchedOddsDetails?: any[];
+  }): Promise<void> {
+    try {
+      const docId = `${year}-week-${week}`;
+      const docRef = doc(db, COLLECTIONS.GAME_MATCHING_STATS, docId);
+      
+      const data = {
+        year,
+        week,
+        ...stats,
+        analyzedAt: Timestamp.now(),
+      };
+      
+      await setDoc(docRef, data, { merge: true });
+      console.log(`💾 Saved matching stats for ${year} Week ${week}: ${stats.matchedGames}/${stats.totalEspnGames} matched (${(stats.matchRate * 100).toFixed(1)}%)`);
+    } catch (error) {
+      console.error('❌ Error saving matching stats:', error);
+      throw error;
+    }
+  },
+
+  /**
+   * Retrieve matching statistics for a specific week/year
+   */
+  async getMatchingStats(year: number, week: number): Promise<any | null> {
+    try {
+      const docId = `${year}-week-${week}`;
+      const docRef = doc(db, COLLECTIONS.GAME_MATCHING_STATS, docId);
+      const docSnap = await getDoc(docRef);
+      
+      if (docSnap.exists()) {
+        return docSnap.data();
+      }
+      
+      return null;
+    } catch (error) {
+      console.error('❌ Error getting matching stats:', error);
+      return null;
+    }
+  },
+
+  /**
+   * Save full matched game data with all context
+   * Uses Admin SDK for server-side operations
+   */
+  async saveMatchedGames(year: number, week: number, matchedGames: any[]): Promise<void> {
+    try {
+      // Use Admin SDK for server-side operations
+      const { getAdminDb } = await import('./firebase-admin');
+      const adminDb = await getAdminDb();
+      const { Timestamp: AdminTimestamp } = await import('firebase-admin/firestore');
+      
+      // Save each matched game individually by gameId
+      const batchPromises = matchedGames.map(async (game) => {
+        const gameDocRef = adminDb.collection(COLLECTIONS.HISTORICAL_MATCHED_GAMES).doc(game.gameId);
+        
+        // Convert Date objects to Admin Timestamps
+        const cleanGame: any = {
+          ...game,
+          year,
+          week,
+          gameTime: game.gameTime instanceof Date 
+            ? AdminTimestamp.fromDate(game.gameTime)
+            : typeof game.gameTime === 'string'
+            ? AdminTimestamp.fromDate(new Date(game.gameTime))
+            : game.gameTime,
+          context: {
+            ...game.context,
+            // Ensure nested Date objects are converted
+            teamPerformance: {
+              ...game.context.teamPerformance,
+              awayTeam: {
+                ...game.context.teamPerformance.awayTeam,
+                recentGames: game.context.teamPerformance.awayTeam.recentGames.map((g: any) => ({
+                  ...g,
+                  // Keep as is - already serialized
+                })),
+              },
+              homeTeam: {
+                ...game.context.teamPerformance.homeTeam,
+                recentGames: game.context.teamPerformance.homeTeam.recentGames.map((g: any) => ({
+                  ...g,
+                  // Keep as is - already serialized
+                })),
+              },
+            },
+          },
+        };
+        
+        // Remove undefined values
+        const cleanData = JSON.parse(JSON.stringify(cleanGame));
+        
+        await gameDocRef.set(cleanData, { merge: true });
+      });
+      
+      await Promise.all(batchPromises);
+      console.log(`💾 Saved ${matchedGames.length} matched games for ${year} Week ${week} to historical_matched_games collection`);
+    } catch (error) {
+      console.error('❌ Error saving matched games:', error);
+      throw error;
+    }
+  },
+
+  /**
+   * Get overall statistics across years
+   */
+  async getOverallStats(startYear: number, endYear: number): Promise<{
+    totalWeeks: number;
+    totalEspnGames: number;
+    totalMatchedGames: number;
+    overallMatchRate: number;
+    overCount: number;
+    underCount: number;
+    pushCount: number;
+    byYear: Record<number, {
+      weeks: number;
+      espnGames: number;
+      matchedGames: number;
+      matchRate: number;
+    }>;
+  }> {
+    try {
+      const { getAdminDb } = await import('./firebase-admin');
+      const adminDb = await getAdminDb();
+      
+      const statsByYear: Record<number, {
+        weeks: number;
+        espnGames: number;
+        matchedGames: number;
+        matchRate: number;
+      }> = {};
+      
+      let totalEspnGames = 0;
+      let totalMatchedGames = 0;
+      let totalWeeks = 0;
+      let overCount = 0;
+      let underCount = 0;
+      let pushCount = 0;
+      
+      // Query all stats documents
+      const snapshot = await adminDb.collection(COLLECTIONS.GAME_MATCHING_STATS).get();
+      
+      snapshot.forEach((doc) => {
+        const data = doc.data();
+        if (data.year >= startYear && data.year <= endYear) {
+          const year = data.year;
+          if (!statsByYear[year]) {
+            statsByYear[year] = {
+              weeks: 0,
+              espnGames: 0,
+              matchedGames: 0,
+              matchRate: 0,
+            };
+          }
+          
+          statsByYear[year].weeks++;
+          statsByYear[year].espnGames += data.totalEspnGames || 0;
+          statsByYear[year].matchedGames += data.matchedGames || 0;
+          
+          totalWeeks++;
+          totalEspnGames += data.totalEspnGames || 0;
+          totalMatchedGames += data.matchedGames || 0;
+        }
+      });
+      
+      // Calculate match rates
+      Object.keys(statsByYear).forEach((yearStr) => {
+        const year = parseInt(yearStr);
+        const yearStats = statsByYear[year];
+        yearStats.matchRate = yearStats.espnGames > 0 
+          ? yearStats.matchedGames / yearStats.espnGames 
+          : 0;
+      });
+      
+      // Get over/under counts from matched games
+      const matchedGamesSnapshot = await adminDb.collection(COLLECTIONS.HISTORICAL_MATCHED_GAMES)
+        .where('year', '>=', startYear)
+        .where('year', '<=', endYear)
+        .get();
+      
+      matchedGamesSnapshot.forEach((doc) => {
+        const game = doc.data();
+        if (game.result) {
+          if (game.result.wentOver) overCount++;
+          else if (game.result.wentUnder) underCount++;
+          else if (game.result.isPush) pushCount++;
+        }
+      });
+      
+      const overallMatchRate = totalEspnGames > 0 ? totalMatchedGames / totalEspnGames : 0;
+      
+      return {
+        totalWeeks,
+        totalEspnGames,
+        totalMatchedGames,
+        overallMatchRate,
+        overCount,
+        underCount,
+        pushCount,
+        byYear: statsByYear,
+      };
+    } catch (error) {
+      console.error('❌ Error getting overall stats:', error);
+      throw error;
+    }
+  },
+
+  /**
+   * Save optimized model
+   */
+  async saveOptimizedModel(model: {
+    weights: any;
+    confidenceThresholds: any;
+    fitness: number;
+    validationResults?: any;
+    trainedOnGames?: number;
+    testAccuracy?: number;
+  }, version: string = 'current'): Promise<void> {
+    try {
+      const docRef = doc(db, COLLECTIONS.OPTIMIZED_MODELS, version);
+      
+      const data = {
+        version,
+        weights: model.weights,
+        confidenceThresholds: model.confidenceThresholds,
+        fitness: model.fitness,
+        validationResults: model.validationResults || null,
+        trainedOnGames: model.trainedOnGames || 0,
+        testAccuracy: model.testAccuracy || 0,
+        trainedAt: Timestamp.now(),
+      };
+      
+      await setDoc(docRef, data, { merge: true });
+      console.log(`💾 Saved optimized model version: ${version}`);
+    } catch (error) {
+      console.error('❌ Error saving optimized model:', error);
+      throw error;
+    }
+  },
+
+  /**
+   * Get optimized model
+   */
+  async getOptimizedModel(version: string = 'current'): Promise<any | null> {
+    try {
+      const docRef = doc(db, COLLECTIONS.OPTIMIZED_MODELS, version);
+      const docSnap = await getDoc(docRef);
+      
+      if (docSnap.exists()) {
+        return docSnap.data();
+      }
+      
+      return null;
+    } catch (error) {
+      console.error('❌ Error getting optimized model:', error);
+      return null;
+    }
+  },
+
+  /**
+   * Get all model versions
+   */
+  async getAllModelVersions(): Promise<Array<{ version: string; trainedAt: any; fitness: number }>> {
+    try {
+      const { getAdminDb } = await import('./firebase-admin');
+      const adminDb = await getAdminDb();
+      
+      const snapshot = await adminDb
+        .collection(COLLECTIONS.OPTIMIZED_MODELS)
+        .orderBy('trainedAt', 'desc')
+        .get();
+      
+      const versions: Array<{ version: string; trainedAt: any; fitness: number }> = [];
+      snapshot.forEach((doc) => {
+        const data = doc.data();
+        versions.push({
+          version: data.version || doc.id,
+          trainedAt: data.trainedAt,
+          fitness: data.fitness || 0,
+        });
+      });
+      
+      return versions;
+    } catch (error) {
+      console.error('❌ Error getting model versions:', error);
+      return [];
+    }
+  },
+};
+
 export default {
   bet: betService,
   weekend: weekendService,
@@ -1543,5 +1849,6 @@ export default {
   gameIdMapping: gameIdMappingService,
   preGameOdds: preGameOddsService,
   prediction: predictionService,
-  historicalOverUnder: historicalOverUnderService
+  historicalOverUnder: historicalOverUnderService,
+  gameMatchingStats: gameMatchingStatsService
 };

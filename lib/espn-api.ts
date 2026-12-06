@@ -1,4 +1,5 @@
 import { Game } from '@/types';
+import { getNFLWeekBoundaries } from './utils';
 
 interface ESPNCompetitor {
   id: string;
@@ -168,10 +169,19 @@ class ESPNApiService {
 
     try {
       // Use proper parameters for the specified year
+      // CRITICAL: ESPN API ignores year parameter for historical data, so we use dates instead
       let url = `${this.baseUrl}/scoreboard`;
-      if (week) {
-        url += `?week=${week}&seasontype=2&year=${yearParam}`;
-        console.log(`📺 Fetching ESPN Week ${week} ${yearParam} with specific parameters`);
+      if (week && yearParam) {
+        // Calculate week boundaries using the same logic as our matching code
+        const { start, end } = getNFLWeekBoundaries(week, yearParam);
+        
+        // Format dates as YYYYMMDD (ESPN API format)
+        const startDateStr = start.toISOString().split('T')[0].replace(/-/g, '');
+        const endDateStr = end.toISOString().split('T')[0].replace(/-/g, '');
+        
+        // Use dates parameter instead of year (ESPN API ignores year for historical data)
+        url += `?dates=${startDateStr}-${endDateStr}&seasontype=2`;
+        console.log(`📺 Fetching ESPN Week ${week} ${yearParam} using dates ${startDateStr}-${endDateStr} (ESPN year param doesn't work for historical)`);
       } else {
         // Default to current week if no week specified
         url += `?seasontype=2&year=${yearParam}`;
